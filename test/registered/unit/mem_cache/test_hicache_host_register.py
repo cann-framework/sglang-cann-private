@@ -369,6 +369,103 @@ class TestHiCacheHostRegister(unittest.TestCase):
         empty = _FakeBuffer(0, 0)
         self.assertIs(alloc(empty), empty)
 
+    def test_npu_acl_backend_registers_immediately_without_mooncake(self):
+        from sglang.srt.mem_cache.pool_host import npu_host_memory
+
+        backend = npu_host_memory.AclHostMemoryBackend()
+        fake_mem = SimpleNamespace(hicache_storage_backend=None)
+        tensor = torch.empty((4, 8), dtype=torch.float32)
+
+        with (
+            mock.patch.object(npu_host_memory, "get_memory", return_value=fake_mem),
+            mock.patch.object(npu_host_memory, "alloc_mmap", return_value=tensor),
+            mock.patch.object(backend, "_register_block") as reg_block,
+        ):
+            out = backend.alloc((4, 8), torch.float32, "cpu", True, None)
+
+        self.assertIs(out, tensor)
+        reg_block.assert_called_once_with(tensor)
+        self.assertEqual(backend._deferred_blocks, {})
+
+    def test_npu_acl_backend_defers_for_mooncake_and_finalizes_in_order(self):
+        from sglang.srt.mem_cache.pool_host import npu_host_memory
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeBaseStore,
+            MooncakeStore,
+        )
+
+        backend = npu_host_memory.AclHostMemoryBackend()
+        fake_mem = SimpleNamespace(hicache_storage_backend="mooncake")
+        t1 = torch.empty((4, 8), dtype=torch.float32)
+        t2 = torch.empty((4, 8), dtype=torch.float32)
+        t3 = torch.empty((4, 8), dtype=torch.float32)
+        events: list[tuple[str, int]] = []
+
+        class _FakeStoreClient:
+            def register_buffer(self, ptr: int, size: int) -> int:
+                events.append(("mooncake_register", ptr))
+                return 0
+
+        def _fake_acl_register(tensor: torch.Tensor) -> None:
+            events.append(("acl_register", tensor.data_ptr()))
+
+        with (
+            mock.patch.object(npu_host_memory, "get_memory", return_value=fake_mem),
+            mock.patch.object(
+                npu_host_memory, "alloc_mmap", side_effect=[t1, t2, t3]
+            ),
+            mock.patch.object(
+                backend, "_register_block", side_effect=_fake_acl_register
+            ),
+            mock.patch.object(npu_host_memory, "is_npu", return_value=True),
+            mock.patch.object(
+                npu_host_memory, "get_host_memory_backend", return_value=backend
+            ),
+        ):
+            backend.alloc((4, 8), torch.float32, "cpu", True, None)
+            backend.alloc((4, 8), torch.float32, "cpu", True, None)
+            backend.alloc((4, 8), torch.float32, "cpu", True, None)
+
+            # Nothing registered with ACL yet.
+            self.assertEqual(events, [])
+            self.assertEqual(len(backend._deferred_blocks), 3)
+
+            # Mooncake registers t1 (base ptr) and an interior view of t2.
+            fake_mc = object.__new__(MooncakeStore)
+            fake_mc.store = _FakeStoreClient()
+            MooncakeBaseStore.register_buffer(fake_mc, t1)
+            MooncakeBaseStore.register_buffer(fake_mc, t2[1:])
+
+            # t3 was not registered by Mooncake; on_host_pools_registered flushes it.
+            fake_mc.on_host_pools_registered()
+
+        self.assertEqual(
+            events,
+            [
+                ("mooncake_register", t1.data_ptr()),
+                ("acl_register", t1.data_ptr()),
+                ("mooncake_register", t2[1:].data_ptr()),
+                ("acl_register", t2.data_ptr()),
+                ("acl_register", t3.data_ptr()),
+            ],
+        )
+        self.assertEqual(backend._deferred_blocks, {})
+
+    def test_npu_deferred_helpers_are_noop_off_npu(self):
+        from sglang.srt.mem_cache.pool_host import npu_host_memory
+
+        tensor = torch.empty((4,), dtype=torch.float32)
+        with (
+            mock.patch.object(npu_host_memory, "is_npu", return_value=False),
+            mock.patch.object(
+                npu_host_memory, "get_host_memory_backend"
+            ) as get_backend,
+        ):
+            npu_host_memory.finalize_deferred_host_block(tensor)
+            npu_host_memory.flush_deferred_host_blocks()
+
+        get_backend.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -467,6 +467,11 @@ class MooncakeBaseStore:
             raise RuntimeError(
                 f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
             )
+        from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+            finalize_deferred_host_block,
+        )
+
+        finalize_deferred_host_block(tensor)
 
     @cached_property
     def _has_request_context_support(self) -> bool:
@@ -1037,6 +1042,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # accessor, or ordinary KV-like host pools used as SWA side pools.
         for buf in self._iter_host_pool_buffers(host_pool):
             super().register_buffer(buf)
+
+    def on_host_pools_registered(self) -> None:
+        super().on_host_pools_registered()
+        from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+            flush_deferred_host_blocks,
+        )
+
+        flush_deferred_host_blocks()
 
     def _tag_keys(self, keys: List[str]) -> List[str]:
         if self.config_prefix is None:
