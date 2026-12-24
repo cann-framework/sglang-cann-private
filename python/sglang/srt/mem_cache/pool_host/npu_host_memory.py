@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -107,6 +108,12 @@ class NpuHostMemoryBackend:
     ) -> torch.Tensor:
         """Allocate one host block visible to the AIV kv_exchange kernel."""
         raise NotImplementedError
+
+    def register_deferred_block(self, ptr: int) -> None:
+        """Finalize registration for a deferred host block covering ``ptr``."""
+
+    def flush_deferred_registrations(self) -> None:
+        """Finalize registration for all remaining deferred host blocks."""
 
 
 class MemfabricHostMemoryBackend(NpuHostMemoryBackend):
@@ -254,6 +261,22 @@ class MemfabricHostMemoryBackend(NpuHostMemoryBackend):
         return tensor
 
 
+def _should_defer_acl_registration() -> bool:
+    """Defer aclrtHostRegister when Mooncake Store will register the host pool.
+
+    On Ascend NPU with HIXL transport, Mooncake Store's RegisterMem()
+    unconditionally calls aclrtHostRegister() and fails with CANN 507910
+    (Mooncake error -600) if AclHostMemoryBackend already registered the same
+    range at allocation time. Deferring until after Mooncake registers lets
+    sgl_kernel_npu's register_acl_host_memory() borrow the existing device
+    mapping via aclrtHostGetDevicePointer() instead of registering twice.
+    """
+    try:
+        return get_memory().hicache_storage_backend == "mooncake"
+    except Exception:
+        return False
+
+
 class AclHostMemoryBackend(NpuHostMemoryBackend):
     """mmap-backed host blocks registered with aclrtHostRegister.
 
@@ -266,6 +289,11 @@ class AclHostMemoryBackend(NpuHostMemoryBackend):
     stays the inherited no-op; the kernel-side host_memory table resolves
     interior views by byte offset at transfer time.
     """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # base_ptr -> (nbytes, tensor) awaiting post-storage registration
+        self._deferred_blocks: dict[int, tuple[int, torch.Tensor]] = {}
 
     def _register_block(self, tensor: torch.Tensor) -> None:
         try:
@@ -297,8 +325,44 @@ class AclHostMemoryBackend(NpuHostMemoryBackend):
         """
         _log_acl_mmap_host_pool()
         tensor = alloc_mmap(tuple(dims), dtype)
+        if _should_defer_acl_registration():
+            ptr = tensor.data_ptr()
+            nbytes = tensor.numel() * tensor.element_size()
+            with self._lock:
+                self._deferred_blocks[ptr] = (nbytes, tensor)
+            logger.info(
+                "[HiCache] Deferred aclrtHostRegister for L2 host block "
+                "(ptr=%#x, nbytes=%d) until storage backend registers it.",
+                ptr,
+                nbytes,
+            )
+            return tensor
         self._register_block(tensor)
         return tensor
+
+    def register_deferred_block(self, ptr: int) -> None:
+        """Register the deferred host block covering ``ptr`` with sgl_kernel_npu."""
+        tensor: torch.Tensor | None = None
+        with self._lock:
+            entry = self._deferred_blocks.pop(ptr, None)
+            if entry is not None:
+                tensor = entry[1]
+            else:
+                for base_ptr, (nbytes, cand) in list(self._deferred_blocks.items()):
+                    if base_ptr <= ptr < base_ptr + nbytes:
+                        self._deferred_blocks.pop(base_ptr, None)
+                        tensor = cand
+                        break
+        if tensor is not None:
+            self._register_block(tensor)
+
+    def flush_deferred_registrations(self) -> None:
+        """Register any remaining deferred host blocks before serving starts."""
+        with self._lock:
+            pending = list(self._deferred_blocks.values())
+            self._deferred_blocks.clear()
+        for _, tensor in pending:
+            self._register_block(tensor)
 
 
 _backend: NpuHostMemoryBackend | None = None
@@ -317,6 +381,24 @@ def get_host_memory_backend() -> NpuHostMemoryBackend | None:
         elif acl_host_memory_enabled():
             _backend = AclHostMemoryBackend()
     return _backend
+
+
+def finalize_deferred_host_block(tensor: torch.Tensor) -> None:
+    """Finalize deferred ACL registration for ``tensor`` on NPU if pending."""
+    if not is_npu():
+        return
+    backend = get_host_memory_backend()
+    if backend is not None:
+        backend.register_deferred_block(tensor.data_ptr())
+
+
+def flush_deferred_host_blocks() -> None:
+    """Finalize all remaining deferred ACL registrations on NPU."""
+    if not is_npu():
+        return
+    backend = get_host_memory_backend()
+    if backend is not None:
+        backend.flush_deferred_registrations()
 
 
 def reserve_mla_split_host_memory(
