@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import importlib.abc
 import os
+from pathlib import Path
 import runpy
 import sys
 from typing import Any
@@ -249,8 +250,19 @@ def _preinit_npu_device() -> None:
         pass
 
 
+def _ensure_bootstrap_pythonpath() -> str:
+    """Prepend ``_bootstrap`` to ``PYTHONPATH`` so SGLang spawn workers install RPC hooks."""
+    bootstrap_dir = str((Path(__file__).resolve().parent / "_bootstrap").resolve())
+    existing = os.environ.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p]
+    if bootstrap_dir not in parts:
+        os.environ["PYTHONPATH"] = os.pathsep.join([bootstrap_dir, *parts])
+    return bootstrap_dir
+
+
 def main(argv: list[str] | None = None) -> int:
     os.environ[MA_HOTSWAP_ENABLE_ENV] = "1"
+    _ensure_bootstrap_pythonpath()
     install_scheduler_hook(force=True)
     install_http_server_hook(force=True)
     _preinit_npu_device()

@@ -50,6 +50,7 @@ _bootstrap_sglang_hotswap()
 
 from sglang.srt.hotswap.adapter import get_adapter, sglang_fused_op_rebinder  # noqa: E402
 from sglang.srt.hotswap.control_protocol import GraphCapabilityError  # noqa: E402
+from sglang.srt.hotswap.entrypoint import _ensure_bootstrap_pythonpath  # noqa: E402
 from sglang.srt.hotswap.local_launcher import render_launch_script  # noqa: E402
 from sglang.srt.hotswap.npu_graph import SGLangGraphCapabilityError  # noqa: E402
 from sglang.srt.hotswap.param_taxonomy import classify_config_patch, parse_set_assignments  # noqa: E402
@@ -175,6 +176,25 @@ class SglangHotswapTaxonomyTest(unittest.TestCase):
                     extra_env=["MA_CONTROL_TOKEN=override"],
                     adapter=eng,
                 )
+
+    def test_spawn_worker_bootstrap_pythonpath(self) -> None:
+        import os
+
+        orig_pp = os.environ.get("PYTHONPATH")
+        try:
+            os.environ["PYTHONPATH"] = "/opt/existing"
+            bdir = _ensure_bootstrap_pythonpath()
+            self.assertTrue((Path(bdir) / "sitecustomize.py").is_file())
+            self.assertTrue(os.environ["PYTHONPATH"].startswith(bdir + os.pathsep))
+            # Idempotent second call
+            before = os.environ["PYTHONPATH"]
+            _ensure_bootstrap_pythonpath()
+            self.assertEqual(os.environ["PYTHONPATH"], before)
+        finally:
+            if orig_pp is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = orig_pp
 
 
 if __name__ == "__main__":
